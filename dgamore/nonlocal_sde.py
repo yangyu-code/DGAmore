@@ -1484,7 +1484,7 @@ def calculate_sigma_proposal(
     :param v_nonloc_full: The non-local interaction on the full q-grid (for the Hartree/Fock term); only read on
         rank 0.
     :param sigma_dmft: The DMFT self-energy (cut to the loop's niv), providing the high-frequency tail.
-    :param delta_sigma: The DMFT-minus-local noise-removal term on the core box (zero in the bare-vertex modes).
+    :param delta_sigma: The DMFT-minus-local noise-removal term on the self-energy box (zero in the bare-vertex modes).
     :param my_irr_q_list: This rank's irreducible q-point list.
     :param mpi_dist_irrk: MPI distributor over the irreducible BZ q-points (see :class:`MpiDistributor`).
     :param comm: The MPI communicator.
@@ -2363,11 +2363,9 @@ def calculate_self_energy_q(
 
     # the bare-vertex modes add no noise-removal term: their self-energy is the one of their RPA kernels alone
     reference = sigma_dmft if config.misc.bare_vertex else sigma_local
-    delta_sigma = sigma_dmft.cut_niv(config.box.niv_core) - reference.cut_niv(config.box.niv_core)
-    # the shell Schwinger-Dyson equation reads no measured vertex, so there is no noise to remove on the shell
-    n_pad = config.box.niv_sigma - config.box.niv_core
-    if n_pad:
-        delta_sigma.mat = np.pad(delta_sigma.mat, [(0, 0)] * (delta_sigma.mat.ndim - 1) + [(n_pad, n_pad)])
+    # on the shell the local self-energy takes the unit three-leg vertex of the shell Schwinger-Dyson equation, so the
+    # term restores the local part of what the bosonic box cuts off (see get_loc_self_energy_vrg)
+    delta_sigma = sigma_dmft.cut_niv(config.box.niv_sigma) - reference.cut_niv(config.box.niv_sigma)
 
     # only rank 0 finishes the proposal with the Hartree-Fock term, which reads the full q-grid interaction; the first
     # proposal transforms the interactions of both terms for the whole loop

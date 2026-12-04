@@ -170,3 +170,34 @@ def test_memory_estimate_of_the_shell_sde_grows_the_kernel_and_sde_branches_only
     for key in ("chiq_aux", "sde", "exact_jacobian"):
         assert on[key].off_distributed + on[key].baseline > off[key].off_distributed + off[key].baseline, key
     assert on["chi0q"].off_distributed == off["chi0q"].off_distributed
+
+
+def test_local_self_energy_with_the_shell_sde_takes_a_unit_vertex_on_the_shell(monkeypatch):
+    """With the switch the local self-energy spans the full box: its core is the one without the switch, and its shell
+    is the one of a unit three-leg vertex, the vertex the shell Schwinger-Dyson equation takes there."""
+    u_loc, gchi0, gammas = _random_local_problem()
+    nvc, nvf, beta = config.box.niv_core, config.box.niv_full, config.sys.beta
+    monkeypatch.setattr(config.sys, "occ_dmft", np.eye(u_loc.n_bands) * 0.4)
+    rng = np.random.default_rng(2)
+    nu = (2 * np.arange(-nvf - config.box.niw_core - 2, nvf + config.box.niw_core + 2) + 1) * np.pi / beta
+    g = GreensFunction(
+        (1 / (1j * nu + 0.3j * np.sign(nu) - rng.normal()))[None, None, None, None, None] * np.eye(u_loc.n_bands)[..., None],
+        calc_filling=False,
+        beta=beta,
+    )
+    gchi0_inv_core = gchi0.cut_niv(nvc).invert().take_vn_diagonal()
+    chi_aux = local_sde.create_auxiliary_chi(gammas[SpinChannel.DENS], gchi0_inv_core, u_loc)
+    vrg = local_sde.create_vrg(chi_aux, gchi0_inv_core)
+    chi = local_sde.create_generalized_chi_with_shell_correction(chi_aux.sum_over_all_vn(beta), gchi0, u_loc)
+
+    off = local_sde.get_loc_self_energy_vrg(vrg, chi, g, u_loc).mat
+    monkeypatch.setattr(config.box, "use_shell_sde", True)
+    on = local_sde.get_loc_self_energy_vrg(vrg, chi, g, u_loc).mat
+    unit = LocalFourPoint.identity(u_loc.n_bands, vrg.niw, nvf, 1, vrg.full_niw_range, vrg.frequency_notation)
+    unit_sigma = local_sde.get_loc_self_energy_vrg(unit, chi, g, u_loc).mat
+
+    assert on.shape[-1] == 2 * nvf
+    shell = np.r_[0 : nvf - nvc, nvf + nvc : 2 * nvf]
+    scale = np.abs(on).max()
+    assert np.abs(on[..., nvf - nvc : nvf + nvc] - off).max() < 1e-6 * scale
+    assert np.abs(on[..., shell] - unit_sigma[..., shell]).max() < 1e-6 * scale
