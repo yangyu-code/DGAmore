@@ -466,7 +466,16 @@ def get_loc_self_energy_vrg(
     :return: The local :class:`SelfEnergy` (including the Hartree-Fock term).
     """
     # 1=i, 2=j, 3=k, 4=l, 7=o, 8=p
-    g_wv = g_dmft.get_g_wv(MFHelper.wn(config.box.niw_core), config.box.niv_core)
+    niv = config.box.niv_sigma
+    g_wv = g_dmft.get_g_wv(MFHelper.wn(config.box.niw_core), niv)
+    if niv > vrg_dens.niv:
+        # the shell Schwinger-Dyson equation takes a unit three-leg vertex on the shell; the local equation must too,
+        # so that the noise-removal term restores there the local part the bosonic box cuts off
+        padded = LocalFourPoint.identity(
+            vrg_dens.n_bands, vrg_dens.niw, niv, 1, vrg_dens.full_niw_range, vrg_dens.frequency_notation
+        )
+        padded.mat[..., niv - vrg_dens.niv : niv + vrg_dens.niv] = vrg_dens.mat
+        vrg_dens = padded
     # eta_d - 1; the identity is sized on the full bosonic range (where niw is correct) and the in-place
     # subtraction hands the result back on the half range
     inner = (vrg_dens - vrg_dens @ u_loc.as_channel(SpinChannel.DENS) @ gchi_dens_sum).to_full_niw_range()
