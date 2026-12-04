@@ -157,6 +157,44 @@ def create_full_vertex_from_gamma(gamma_r: LocalFourPoint, gchi0: LocalFourPoint
     return _solve_full_vertex_push_through(gamma_r, gchi0, u_loc.as_channel(gamma_r.channel), config.sys.beta, niv_full)
 
 
+def append_shell_column(
+    f_r: LocalFourPoint, vrg_r: LocalFourPoint, chi_r: LocalFourPoint, u_loc: LocalInteraction
+) -> LocalFourPoint:
+    r"""
+    Appends to the free (second) fermionic axis of the padded local full vertex of
+    :func:`create_full_vertex_from_gamma` its column at a shell frequency :math:`\nu_{\mathrm{s}}`, once at each end,
+    for the Schwinger-Dyson equation on the shell (``config.box.use_shell_sde``). With the irreducible vertex padded
+    with :math:`U_{r}` outside the core box, :math:`\Gamma_{r} = U_{r} + \tilde\Gamma_{r}` with :math:`\tilde\Gamma_{r}`
+    on the core block alone, the rank-one part splits off (single-boson exchange),
+    :math:`F_{r} = \tilde F_{r} + \gamma^{*}_{r} W_{r} \gamma^{*}_{r}`, and :math:`\tilde F_{r}` vanishes in every
+    shell column, where the right three-leg vertex is one:
+
+    .. math:: F^{\omega\nu'\nu_{\mathrm{s}}}_{r;1234} = \sum_{ab} \gamma^{*;\omega\nu'}_{r;12ab}\, W^{\omega}_{r;ba34},
+        \qquad W_{r} = U_{r} - U_{r}\chi_{r}U_{r},
+
+    with :math:`\gamma^{*}_{r}` the local three-leg vertex on the core box and the compound identity on the shell and
+    :math:`\chi_{r}` the shell-corrected local susceptibility. The column does not depend on :math:`\nu_{\mathrm{s}}`.
+
+    :param f_r: The padded full vertex on the :math:`2 n_{\nu,\mathrm{full}} \times 2 n_{\nu,\mathrm{core}}` box;
+        its array is replaced by the :math:`2 n_{\nu,\mathrm{full}} \times 2 (n_{\nu,\mathrm{core}} + 1)` one.
+    :param vrg_r: The local three-leg vertex :math:`\gamma^{*}_{r}` (core box, the bosonic range of ``f_r``).
+    :param chi_r: The shell-corrected local susceptibility :math:`\chi_{r}` (the bosonic range of ``f_r``).
+    :param u_loc: The bare local interaction :math:`U`.
+    :return: ``f_r`` with the shell columns.
+    """
+    u_r = u_loc.as_channel(f_r.channel)
+    w_r = u_r.mat[..., None] - (u_r @ chi_r @ u_r).mat
+    nf, nc = f_r.niv_first, vrg_r.niv
+    eye = np.eye(f_r.n_bands)
+    gamma = np.empty(vrg_r.mat.shape[:-1] + (2 * nf,), dtype=f_r.mat.dtype)
+    gamma[...] = np.einsum("ad,bc->abcd", eye, eye)[..., None, None]
+    gamma[..., nf - nc : nf + nc] = vrg_r.mat
+    column = np.einsum("ijabwv,baklw->ijklwv", gamma, w_r)[..., None]
+    f_r.mat = np.concatenate((column, f_r.mat, column), axis=-1)
+    f_r.update_original_shape()
+    return f_r
+
+
 def _half_niw_bubble_and_w_dim(gamma_r: LocalFourPoint, gchi0: LocalFourPoint) -> tuple[np.ndarray, int]:
     r"""
     Returns the bubble's array aligned to the vertex's bosonic range together with the number of bosonic slices.
@@ -362,6 +400,8 @@ def create_vertex_functions(
 
     # last: the full vertex is the largest output, so the auxiliary susceptibility is gone before it is allocated
     f_r = create_full_vertex_from_gamma(gamma_r, gchi0, u_loc)
+    if config.box.use_shell_sde and config.box.niv_shell > 0:
+        f_r = append_shell_column(f_r, vrg_r, gchi_r_aux_sum, u_loc)
     logger.info(f"Local full vertex F^wvv' ({f_r.channel.value}) calculated.")
 
     return gamma_r, gchi_r_aux_sum, vrg_r, f_r, gchi_r

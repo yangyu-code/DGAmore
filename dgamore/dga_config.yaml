@@ -3,6 +3,8 @@ box_sizes:
   niv_core: -1 # Number of fermionic frequencies used from G2(w,v,v'); default: -1 (all)
   niv_shell: 0 # Number of fermionic frequencies used for explicit asymptotics. If left at 0, no asymptotics are used;
   # -1 takes the largest shell the DMFT input allows (niv_dmft - niv_core - niw_core), larger values are clamped to it. Default: 0
+  use_shell_sde: False # If True, the non-local SDE also yields the self-energy on the shell (niv_core to niv_full) with a unit three-leg
+  # vertex there; otherwise the shell carries the DMFT self-energy. Default: False
 
 lattice:
   symmetries: "auto" # Specify lattice symmetry group. For availability, check out the file 'brillouin_zone.py'
