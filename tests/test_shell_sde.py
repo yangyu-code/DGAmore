@@ -1,12 +1,18 @@
+import os
+
 import numpy as np
+import pytest
 
 import dgamore.config as config
-from dgamore import local_sde
+from dgamore import local_sde, output_files
 from dgamore.bubble_gen import BubbleGenerator
 from dgamore.greens_function import GreensFunction
 from dgamore.interaction import LocalInteraction
 from dgamore.local_four_point import LocalFourPoint
 from dgamore.n_point_base import SpinChannel
+from tests import test_sigma_jacobian as tsj
+
+pytestmark = pytest.mark.usefixtures("one_blas_thread")
 
 
 def _random_local_problem(n_bands=3, niw=4, nvc=4, nvs=3, beta=2.0, seed=1):
@@ -58,3 +64,67 @@ def test_shell_column_equals_column_of_dense_padded_full_vertex():
         for shell_column in (0, nvf - nvc - 1, nvf + nvc, 2 * nvf - 1):
             for appended in (0, -1):
                 assert np.abs(f_r.mat[..., appended] - dense.mat[..., shell_column]).max() < 1e-5 * scale
+
+
+def _shell_loop_state(monkeypatch, tmp_path, bare_vertex=False):
+    """The end_2_end fixture's loop state (see tests.test_sigma_jacobian._loop_state) with the shell Schwinger-Dyson
+    equation switched on: the stored double-counting vertex gets its shell columns from the stored local three-leg
+    vertices and susceptibilities, written with the irreducible vertices to ``tmp_path``."""
+    state = tsj._loop_state(monkeypatch)
+    folder = config.output.output_path
+    load = lambda name: np.load(os.path.join(folder, f"{name}.npy"))
+    f_dc = load(output_files.F_DC_LOC)
+    columns = {}
+    for ch in (SpinChannel.DENS, SpinChannel.MAGN):
+        vrg = LocalFourPoint(load(output_files.local_name("vrg", ch)), ch, 1, 1, False, True)
+        chi = LocalFourPoint(load(output_files.local_name("chi", ch)), ch, 1, 0, False, True)
+        f_r = local_sde.append_shell_column(LocalFourPoint(f_dc.copy(), ch, 1, 2, False, True), vrg, chi, state.u_loc)
+        columns[ch] = f_r.mat[..., :1]
+    column = 0.5 * (columns[SpinChannel.DENS] + 3 * columns[SpinChannel.MAGN])
+    with open(tmp_path / f"{output_files.F_DC_LOC}.npy", "wb") as file:  # the autouse fixture mutes np.save
+        np.lib.format.write_array(file, np.concatenate((column, f_dc, column), axis=-1))
+    for ch in (SpinChannel.DENS, SpinChannel.MAGN):
+        name = output_files.local_name("gamma", ch)
+        os.symlink(os.path.join(folder, f"{name}.npy"), tmp_path / f"{name}.npy")
+    config.output.output_path = str(tmp_path)
+    monkeypatch.setattr(config.box, "use_shell_sde", True)
+    monkeypatch.setattr(config.misc, "do_flex", bare_vertex)
+    state.delta_sigma.mat = np.zeros(state.delta_sigma.mat.shape[:-1] + (2 * config.box.niv_sigma,), np.complex128)
+    return state
+
+
+def _proposal_window(state, niv):
+    """The window ``|nu| < niv`` of the proposal of the DMFT start (compressed momentum axis)."""
+    proposal = tsj._proposal(state, state.sigma_dmft, config.sys.mu)
+    return proposal.mat[..., proposal.niv - niv : proposal.niv + niv]
+
+
+@pytest.mark.parametrize("bare_vertex", [False, True])
+def test_shell_sde_keeps_the_core_and_fills_the_shell(bare_vertex, monkeypatch, tmp_path):
+    """With the switch the proposal is the SDE's on the full box: its core window is the one without the switch (the
+    kernel's core columns do not change), and its shell differs from the DMFT self-energy the switch replaces."""
+    state = _shell_loop_state(monkeypatch, tmp_path, bare_vertex)
+    nvc, nvf = config.box.niv_core, config.box.niv_full
+    assert config.box.niv_sigma == nvf > nvc
+    on = _proposal_window(state, nvf)
+    monkeypatch.setattr(config.box, "use_shell_sde", False)
+    state.delta_sigma.mat = state.delta_sigma.mat[..., nvf - nvc : nvf + nvc]
+    off = _proposal_window(state, nvf)
+
+    core = slice(nvf - nvc, nvf + nvc)
+    shell = np.r_[0 : nvf - nvc, nvf + nvc : 2 * nvf]
+    assert np.allclose(on[..., core], off[..., core], rtol=0, atol=1e-10 * np.abs(off).max())
+    assert np.abs(on[..., shell] - off[..., shell]).max() > 1e-4 * np.abs(off).max()
+
+
+def test_shell_sde_of_the_bare_vertex_is_its_kernel_repeated_over_the_shell(monkeypatch, tmp_path):
+    """In the bare-vertex mode the kernel carries no fermionic frequency, so the switch only widens the box of the
+    same contraction: the proposal on the full box is the one of the kernel repeated over it, computed with the core
+    box set to the full one."""
+    state = _shell_loop_state(monkeypatch, tmp_path, bare_vertex=True)
+    nvf = config.box.niv_full
+    on = _proposal_window(state, nvf)
+    monkeypatch.setattr(config.box, "use_shell_sde", False)
+    monkeypatch.setattr(config.box, "niv_core", nvf)
+    wide = _proposal_window(state, nvf)
+    assert np.allclose(on, wide, rtol=0, atol=1e-10 * np.abs(wide).max())
