@@ -471,11 +471,12 @@ def get_loc_self_energy_vrg(
     if niv > vrg_dens.niv:
         # the shell Schwinger-Dyson equation takes a unit three-leg vertex on the shell; the local equation must too,
         # so that the noise-removal term restores there the local part the bosonic box cuts off
-        padded = LocalFourPoint.identity(
-            vrg_dens.n_bands, vrg_dens.niw, niv, 1, vrg_dens.full_niw_range, vrg_dens.frequency_notation
+        unit = LocalFourPoint.identity(vrg_dens.n_bands, 0, niv, 1).mat  # one bosonic row, broadcast over omega
+        mat = np.broadcast_to(unit, vrg_dens.mat.shape[:-1] + (2 * niv,)).astype(vrg_dens.mat.dtype)
+        mat[..., niv - vrg_dens.niv : niv + vrg_dens.niv] = vrg_dens.mat
+        vrg_dens = LocalFourPoint(
+            mat, vrg_dens.channel, 1, 1, vrg_dens.full_niw_range, frequency_notation=vrg_dens.frequency_notation
         )
-        padded.mat[..., niv - vrg_dens.niv : niv + vrg_dens.niv] = vrg_dens.mat
-        vrg_dens = padded
     # eta_d - 1; the identity is sized on the full bosonic range (where niw is correct) and the in-place
     # subtraction hands the result back on the half range
     inner = (vrg_dens - vrg_dens @ u_loc.as_channel(SpinChannel.DENS) @ gchi_dens_sum).to_full_niw_range()
