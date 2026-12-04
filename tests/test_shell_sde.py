@@ -183,7 +183,8 @@ def test_local_self_energy_with_the_shell_sde_takes_a_unit_vertex_on_the_shell(f
     rng = np.random.default_rng(2)
     nu = (2 * np.arange(-nvf - config.box.niw_core - 2, nvf + config.box.niw_core + 2) + 1) * np.pi / beta
     g = GreensFunction(
-        (1 / (1j * nu + 0.3j * np.sign(nu) - rng.normal()))[None, None, None, None, None] * np.eye(u_loc.n_bands)[..., None],
+        (1 / (1j * nu + 0.3j * np.sign(nu) - rng.normal()))[None, None, None, None, None]
+        * np.eye(u_loc.n_bands)[..., None],
         calc_filling=False,
         beta=beta,
     )
