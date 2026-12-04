@@ -128,3 +128,30 @@ def test_shell_sde_of_the_bare_vertex_is_its_kernel_repeated_over_the_shell(monk
     monkeypatch.setattr(config.box, "niv_core", nvf)
     wide = _proposal_window(state, nvf)
     assert np.allclose(on, wide, rtol=0, atol=1e-10 * np.abs(wide).max())
+
+
+def test_exact_jacobian_with_the_shell_sde_matches_central_differences_of_the_loop_map(monkeypatch, tmp_path):
+    """J y equals the central difference of the loop's map along a reachable direction on the full box, the shell
+    kernel's change (the unit-vertex channel terms and the double-counting column) included."""
+    state = _shell_loop_state(monkeypatch, tmp_path)
+    base, mu0 = tsj._start(state)
+    jac = tsj._jacobian(state, base, mu0)
+    x0 = tsj._core(base).copy()
+    assert x0.shape[-1] == 2 * config.box.niv_full
+    y = jac.project(np.random.default_rng(3).standard_normal(jac.n_real))
+    dx = np.reshape(tsj._window(y), x0.shape)
+    y *= 1e-2 * np.linalg.norm(x0) / np.linalg.norm(dx)
+    dx = np.reshape(tsj._window(y), x0.shape)
+
+    jy = jac.matvec(y)
+    jac.free()
+
+    h = 1e-5
+    sides = {}
+    for step in (2, 1, -1, -2):
+        sigma = tsj._with_core(base, x0 + step * h * dx)
+        sides[step] = tsj._core(tsj._proposal(state, sigma, tsj._mu_and_occupations(state, sigma, mu0)))
+    fd = tsj._sector((8 * (sides[1] - sides[-1]) - (sides[2] - sides[-2])) / (12 * h))
+    shell = np.abs(jy - fd).max() / np.abs(fd).max()
+    print(f"exact Jacobian vs five-point difference, shell SDE: max |Jy - fd| / max |fd| = {shell:.2e}")
+    assert np.allclose(jy, fd, rtol=0, atol=1e-7 * np.abs(fd).max())

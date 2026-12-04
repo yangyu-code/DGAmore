@@ -278,19 +278,22 @@ class ExactJacobian:
         # and the proposal's time-reversal average, as the forward map has them
         self._complex_ek = np.iscomplexobj(np.real_if_close(self._ek))
         self._tr_average = nb > 1 and sde_kernels.has_time_reversal(self._ek)
-        if any(niv - SelfEnergy._n_freq_fit(niv) < box.niv_core for niv in (sigma.niv, sigma_dmft_full.niv)):
+        if any(niv - SelfEnergy._n_freq_fit(niv) < box.niv_sigma for niv in (sigma.niv, sigma_dmft_full.niv)):
             config.logger.warning(
                 f"Exact Jacobian: the moment-fit window of the loop box (niv {sigma.niv}) or of the DMFT box (niv "
-                f"{sigma_dmft_full.niv}) reaches into the core window (niv_core {box.niv_core}); the products hold "
+                f"{sigma_dmft_full.niv}) reaches into the iterated window (niv {box.niv_sigma}); the products hold "
                 f"the fitted Sigma_inf fixed and miss its change."
             )
-        self._sector_shape = (k_grid.nk_irr, nb, nb, box.niv_core)
+        # with the shell Schwinger-Dyson equation the iterated window and the kernel reach the shell (see
+        # config.box.use_shell_sde), where the kernel is the double-counting column and the unit-vertex channel terms
+        self._shell = box.niv_sigma > box.niv_core
+        self._sector_shape = (k_grid.nk_irr, nb, nb, box.niv_sigma)
         self.n_real = 2 * int(np.prod(self._sector_shape))
-        self._to_sector, self._from_sector = tracker_sector_maps(k_grid, box.niv_core, nb, beta)
+        self._to_sector, self._from_sector = tracker_sector_maps(k_grid, box.niv_sigma, nb, beta)
         self._project = None
         if comm.rank == 0:
             rows = sigma.mat.reshape(-1, nb, nb, sigma.mat.shape[-1])[
-                ..., sigma.niv - box.niv_core : sigma.niv + box.niv_core
+                ..., sigma.niv - box.niv_sigma : sigma.niv + box.niv_sigma
             ]
             keep = np.array([[bool(np.any(rows[:, a, b] != 0)) for b in range(nb)] for a in range(nb)])
             self._project = sector_projector(k_grid, keep)
@@ -335,7 +338,7 @@ class ExactJacobian:
                 self._channels.append(
                     (weight, channel, v_nonloc.as_channel(channel) + u_r, self._inactive_pairs(channel, u_r))
                 )
-            self._kernel = self._held(SpinChannel.NONE, 1)
+            self._kernel = self._held(SpinChannel.NONE, 1, niv=box.niv_sigma)
             self._gchi0_inv = self._held(SpinChannel.NONE, 1, _INVERSE_ORDER)
             self._chi = {channel: self._held(channel, 0) for _, channel, *_ in self._channels}
             self._vrg = {}
@@ -404,18 +407,22 @@ class ExactJacobian:
             inactive = pairs if inactive is None else np.intersect1d(inactive, pairs)
         return inactive
 
-    def _held(self, channel: SpinChannel, num_vn: int, order: tuple[int, ...] | None = None) -> FourPoint:
+    def _held(
+        self, channel: SpinChannel, num_vn: int, order: tuple[int, ...] | None = None, niv: int | None = None
+    ) -> FourPoint:
         """
         Returns a zero object on this rank's irreducible q-points and every stored bosonic frequency (half niw range,
-        core fermionic box), which the constructor fills window by window.
+        core fermionic box unless ``niv`` says otherwise), which the constructor fills window by window.
 
         :param channel: Spin channel of the object (see :class:`SpinChannel`).
         :param num_vn: Number of fermionic frequency axes (0 or 1).
         :param order: The axis order of its storage, ``None`` for its own.
+        :param niv: Number of positive fermionic frequencies, ``None`` for the core box.
         :return: The zero :class:`FourPoint` (compressed momentum axis).
         """
         box, nb = config.box, config.sys.n_bands
-        shape = (self._dist.my_size, nb, nb, nb, nb, box.niw_core + 1) + (2 * box.niv_core,) * num_vn
+        niv = box.niv_core if niv is None else niv
+        shape = (self._dist.my_size, nb, nb, nb, nb, box.niw_core + 1) + (2 * niv,) * num_vn
         order = tuple(range(len(shape))) if order is None else order
         storage = np.zeros(tuple(shape[a] for a in order), dtype=n_point_base.DTYPE)
         return FourPoint(
@@ -541,8 +548,13 @@ class ExactJacobian:
             contraction = sde_kernels.contract_dc_vertex(f_dc, bubble)
         dc_kernel, full_sum, core_sum, core = self._split_bubble(bubble, contraction)
         contraction = None
-        kernel = self._kernel.take_wn_slice(w0, w1, copy=False).add(dc_kernel, copy=False)
-        dc_kernel.free()
+        shell = None
+        if self._shell:
+            # the core box is summed apart and joined with the shell kernel once the channels have added to both
+            kernel, shell = sde_kernels.split_shell_column(dc_kernel)
+        else:
+            kernel = self._kernel.take_wn_slice(w0, w1, copy=False).add(dc_kernel, copy=False)
+            dc_kernel.free()
         gchi0_inv = self._gchi0_inv.take_wn_slice(w0, w1, copy=False).add(core.invert(copy=False), copy=False)
         core.free()
         for weight, channel, u_r, inactive in self._channels:
@@ -556,11 +568,33 @@ class ExactJacobian:
             term = sde_kernels.calculate_kernel_r_q(vrg, chi, self._v_nonloc, u_loc, per_wn=True).scale(weight)
             kernel.add(term, copy=False)
             term.free()
+            if shell is not None:
+                shell.add(self._unit_vertex_term(chi, u_r, weight), copy=False)
             if channel in self._vrg:
                 self._vrg[channel].take_wn_slice(w0, w1, copy=False).add(vrg, copy=False)
             vrg.free()
+        if shell is not None:
+            joined = sde_kernels.join_shell_kernel(kernel, shell, config.box.niv_sigma)
+            self._kernel.take_wn_slice(w0, w1, copy=False).add(joined, copy=False)
+            joined.free()
         full_sum.free()
         core_sum.free()
+
+    @staticmethod
+    def _unit_vertex_term(chi: FourPoint, u_r: Interaction, weight: float) -> FourPoint:
+        r"""
+        Returns a channel's kernel at a unit three-leg vertex, :math:`-w_{r}\,\mathcal{U}^{\mathbf{q}}_{r}\chi
+        \mathcal{U}^{\mathbf{q}}_{r}` in the contraction layout (see
+        :func:`~dgamore.sde_kernels.calculate_rpa_kernel_r_q`), the shell kernel of ``config.box.use_shell_sde``, or
+        its change for a change of :math:`\chi`; the products take the bosonic frequency as a batch index.
+
+        :param chi: The susceptibility :math:`\chi^{\mathrm{q}}_{r}` or its change (only read).
+        :param u_r: The channel-projected total interaction :math:`\mathcal{U}^{\mathbf{q}}_{r}`.
+        :param weight: The channel's weight :math:`w_{r}` in the kernel.
+        :return: The term without fermionic axis.
+        """
+        term = chi.matmul(u_r, left_hand_side=False, per_wn=True).matmul(u_r, per_wn=True)
+        return term.permute_orbitals("abcd->badc", copy=False).scale(-weight)
 
     def _greens_function(self, mat: np.ndarray) -> GreensFunction:
         """
@@ -588,11 +622,11 @@ class ExactJacobian:
         over the core window, the occupation change at fixed :math:`\mu`, in momentum chunks (rank 0); its real part
         for a real dispersion, as the occupation takes it.
 
-        :param dx: The window change ``[k, o1, o2, 2 niv_core]``.
+        :param dx: The window change ``[k, o1, o2, 2 niv_sigma]``.
         :return: The change ``[k, o1, o2]`` (complex128 for a complex dispersion, float64 otherwise).
         """
         g = self._giwk.mat.reshape(-1, *self._giwk.mat.shape[-3:])
-        core = slice(self._giwk.niv - config.box.niv_core, self._giwk.niv + config.box.niv_core)
+        core = slice(self._giwk.niv - config.box.niv_sigma, self._giwk.niv + config.box.niv_sigma)
         out = np.empty(g.shape[:3], dtype=np.complex128 if self._complex_ek else np.float64)
         for start, stop in mpi_utils.row_chunks(g.shape[0], g.itemsize, g[0].size, memory_estimator.SLICE_CHUNK_BYTES):
             change = _sandwich(g[start:stop, ..., core], dx[start:stop])
@@ -606,11 +640,11 @@ class ExactJacobian:
         the k-averaged occupation of every orbital at fixed :math:`\mu` when only the correlated block of
         :math:`\Sigma` changes.
 
-        :param dx: The window change ``[k, o1, o2, 2 niv_core]``.
+        :param dx: The window change ``[k, o1, o2, 2 niv_sigma]``.
         :return: The change of the trace.
         """
         g2 = self._g2.reshape(-1, *self._g2.shape[-3:])
-        core = slice(self._giwk.niv - config.box.niv_core, self._giwk.niv + config.box.niv_core)
+        core = slice(self._giwk.niv - config.box.niv_sigma, self._giwk.niv + config.box.niv_sigma)
         total = 0.0
         for start, stop in mpi_utils.row_chunks(
             g2.shape[0], g2.itemsize, g2[0].size, memory_estimator.SLICE_CHUNK_BYTES
@@ -625,13 +659,13 @@ class ExactJacobian:
         With uncorrelated orbitals the :math:`\delta\mu` term is the correlated block of :math:`(G^{\mathrm{k}})^2`
         over every orbital.
 
-        :param dx: The window change ``[k, o1, o2, 2 niv_core]``.
+        :param dx: The window change ``[k, o1, o2, 2 niv_sigma]``.
         :param dmu: The chemical-potential change.
         :return: None.
         """
         g = self._giwk.mat.reshape(-1, *self._giwk.mat.shape[-3:])
         g2 = None if self._g2 is None else self._g2.reshape(g.shape)
-        core = slice(self._giwk.niv - config.box.niv_core, self._giwk.niv + config.box.niv_core)
+        core = slice(self._giwk.niv - config.box.niv_sigma, self._giwk.niv + config.box.niv_sigma)
         dg = self._dg.reshape(g.shape)
         for start, stop in mpi_utils.row_chunks(g.shape[0], g.itemsize, g[0].size, memory_estimator.SLICE_CHUNK_BYTES):
             rows = slice(start, stop)
@@ -693,6 +727,9 @@ class ExactJacobian:
         """
         beta, (w0, w1) = self._beta, w_window
         dkernels = [part[0].compress_q_dimension().to_half_niw_range() for part in parts]
+        dshells = [None] * len(dkernels)
+        if self._shell:
+            dkernels, dshells = map(list, zip(*(sde_kernels.split_shell_column(dk) for dk in dkernels)))
         dcores = [dcore for *_, dcore in parts]
         gchi0_inv = self._gchi0_inv.take_wn_slice(w0, w1, copy=False)
         fused = config.sys.n_bands**2 * 2 * config.box.niv_core >= _FUSED_SOLVE_MIN_COMPOUND
@@ -717,7 +754,7 @@ class ExactJacobian:
                     vrg = sde_kernels.create_vrg_r_q(aux, gchi0_inv, copy=False)
                     # the right-hand sides the slices built, bit for bit
                     rhs = [gchi0_inv @ (dcore @ vrg) for dcore in dcores]
-            for dkernel, (_, dfull_sum, dcore_sum, _), t, s in zip(dkernels, parts, rhs, solved):
+            for dkernel, dshell, (_, dfull_sum, dcore_sum, _), t, s in zip(dkernels, dshells, parts, rhs, solved):
                 dvrg = (gchi0_inv @ s).sub(t, copy=False)
                 t.free()
                 dsum = s.scale(1.0 / beta).sum_over_all_vn(beta) + dfull_sum - dcore_sum
@@ -727,12 +764,18 @@ class ExactJacobian:
                 dk = dvrg - dvrg.matmul(u_r, per_wn=True) @ chi - vrg.matmul(u_r, per_wn=True) @ dchi
                 term = dk.matmul(u_r, per_wn=True).permute_orbitals("abcd->badc", copy=False).scale(weight)
                 dkernel.add(term, copy=False)
+                if dshell is not None:
+                    dshell.add(self._unit_vertex_term(dchi, u_r, weight), copy=False)
             if channel not in self._vrg:
                 vrg.free()
         for _, dfull_sum, dcore_sum, dcore in parts:
             dcore.free()
             dfull_sum.free()
             dcore_sum.free()
+        if self._shell:
+            dkernels = [
+                sde_kernels.join_shell_kernel(dk, ds, config.box.niv_sigma) for dk, ds in zip(dkernels, dshells)
+            ]
         return dkernels
 
     def _apply_change(self, y: np.ndarray) -> tuple[float, np.ndarray | None, np.ndarray | None]:
