@@ -172,10 +172,12 @@ def test_memory_estimate_of_the_shell_sde_grows_the_kernel_and_sde_branches_only
     assert on["chi0q"].off_distributed == off["chi0q"].off_distributed
 
 
-def test_local_self_energy_with_the_shell_sde_takes_a_unit_vertex_on_the_shell(monkeypatch):
+@pytest.mark.parametrize("full_niw_range", [True, False])
+def test_local_self_energy_with_the_shell_sde_takes_a_unit_vertex_on_the_shell(full_niw_range, monkeypatch):
     """With the switch the local self-energy spans the full box: its core is the one without the switch, and its shell
-    is the one of a unit three-leg vertex, the vertex the shell Schwinger-Dyson equation takes there."""
-    u_loc, gchi0, gammas = _random_local_problem()
+    is the one of a unit three-leg vertex, the vertex the shell Schwinger-Dyson equation takes there. An even niw_core
+    + 1 bosonic rows on the half range, as in the local part, catches a unit vertex sized from a misread niw."""
+    u_loc, gchi0, gammas = _random_local_problem(niw=5)
     nvc, nvf, beta = config.box.niv_core, config.box.niv_full, config.sys.beta
     monkeypatch.setattr(config.sys, "occ_dmft", np.eye(u_loc.n_bands) * 0.4)
     rng = np.random.default_rng(2)
@@ -188,12 +190,14 @@ def test_local_self_energy_with_the_shell_sde_takes_a_unit_vertex_on_the_shell(m
     gchi0_inv_core = gchi0.cut_niv(nvc).invert().take_vn_diagonal()
     chi_aux = local_sde.create_auxiliary_chi(gammas[SpinChannel.DENS], gchi0_inv_core, u_loc)
     vrg = local_sde.create_vrg(chi_aux, gchi0_inv_core)
+    vrg = vrg.to_full_niw_range() if full_niw_range else vrg.to_half_niw_range()  # the local part passes it halved
     chi = local_sde.create_generalized_chi_with_shell_correction(chi_aux.sum_over_all_vn(beta), gchi0, u_loc)
 
     off = local_sde.get_loc_self_energy_vrg(vrg, chi, g, u_loc).mat
     monkeypatch.setattr(config.box, "use_shell_sde", True)
     on = local_sde.get_loc_self_energy_vrg(vrg, chi, g, u_loc).mat
-    unit = LocalFourPoint.identity(u_loc.n_bands, vrg.niw, nvf, 1, vrg.full_niw_range, vrg.frequency_notation)
+    unit = np.broadcast_to(LocalFourPoint.identity(u_loc.n_bands, 0, nvf, 1).mat, vrg.mat.shape[:-1] + (2 * nvf,))
+    unit = LocalFourPoint(unit.copy(), vrg.channel, 1, 1, vrg.full_niw_range)
     unit_sigma = local_sde.get_loc_self_energy_vrg(unit, chi, g, u_loc).mat
 
     assert on.shape[-1] == 2 * nvf
