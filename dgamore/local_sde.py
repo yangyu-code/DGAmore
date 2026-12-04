@@ -185,11 +185,11 @@ def append_shell_column(
     u_r = u_loc.as_channel(f_r.channel)
     w_r = u_r.mat[..., None] - (u_r @ chi_r @ u_r).mat
     nf, nc = f_r.niv_first, vrg_r.niv
-    eye = np.eye(f_r.n_bands)
-    gamma = np.empty(vrg_r.mat.shape[:-1] + (2 * nf,), dtype=f_r.mat.dtype)
-    gamma[...] = np.einsum("ad,bc->abcd", eye, eye)[..., None, None]
-    gamma[..., nf - nc : nf + nc] = vrg_r.mat
-    column = np.einsum("ijabwv,baklw->ijklwv", gamma, w_r)[..., None]
+    # the compound identity on the shell gives W itself, written as one value so the column is constant there bit for
+    # bit (see LocalFourPoint.first_frequency_is_constant_outside)
+    column = np.empty(w_r.shape + (2 * nf, 1), dtype=f_r.mat.dtype)
+    column[...] = w_r[..., None, None]
+    column[..., nf - nc : nf + nc, 0] = np.einsum("ijabwv,baklw->ijklwv", vrg_r.mat, w_r)
     f_r.mat = np.concatenate((column, f_r.mat, column), axis=-1)
     f_r.update_original_shape()
     return f_r

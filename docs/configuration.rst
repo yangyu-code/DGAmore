@@ -49,7 +49,10 @@ and the double-counting kernel to the shell column of the padded local full vert
 :math:`F_{r}^{\nu'\nu_{\mathrm{s}}} = \gamma^{*}_{r}(\nu')\,W_{r}` with :math:`W_{r} = U_{r} - U_{r}\chi_{r}U_{r}`;
 both do not depend on the shell frequency. The noise-removal term is zero on the shell, and the DMFT self-energy
 starts at ``niv_full``. The self-consistency stores and mixes the self-energy on the whole ``niv_full`` box, and the
-self-energy kernel grows by the factor ``niv_full / niv_core``. Without a shell the switch has no effect.
+self-energy kernel grows by the factor ``niv_full / niv_core``; the Jacobian tracker and the exact Jacobian act on
+that box too. The local part must run with the switch on, since it writes the shell column into ``f_dc_loc``; a
+non-local step with the switch and a vertex without that column stops with an error. Without a shell the switch has
+no effect.
 
 Lattice and symmetries
 -----------------------
