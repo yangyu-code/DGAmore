@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import dgamore.config as config
-from dgamore import local_sde, output_files
+from dgamore import local_sde, memory_estimator, output_files
 from dgamore.bubble_gen import BubbleGenerator
 from dgamore.greens_function import GreensFunction
 from dgamore.interaction import LocalInteraction
@@ -155,3 +155,18 @@ def test_exact_jacobian_with_the_shell_sde_matches_central_differences_of_the_lo
     shell = np.abs(jy - fd).max() / np.abs(fd).max()
     print(f"exact Jacobian vs five-point difference, shell SDE: max |Jy - fd| / max |fd| = {shell:.2e}")
     assert np.allclose(jy, fd, rtol=0, atol=1e-7 * np.abs(fd).max())
+
+
+def test_memory_estimate_of_the_shell_sde_grows_the_kernel_and_sde_branches_only_where_the_box_grows():
+    """The core box as the self-energy box is the estimate without it; the full box grows the kernel section, the
+    column contraction and the exact Jacobian, and leaves the bubble alone."""
+    params = dict(
+        n_bands=2, nk_tot=64, nk_irr=10, niw_core=6, niv_core=6, niv_full=10, niv_cut=26, niv_dmft=40, niv_pp=3
+    )
+    kwargs = dict(n_ranks=2, with_eliashberg=False, with_exact_jacobian=True, with_jacobian_tracker=True)
+    off = memory_estimator.estimate_peaks(**params, **kwargs)
+    assert memory_estimator.estimate_peaks(**params, **kwargs, niv_sigma=params["niv_core"]) == off
+    on = memory_estimator.estimate_peaks(**params, **kwargs, niv_sigma=params["niv_full"])
+    for key in ("chiq_aux", "sde", "exact_jacobian"):
+        assert on[key].off_distributed + on[key].baseline > off[key].off_distributed + off[key].baseline, key
+    assert on["chi0q"].off_distributed == off["chi0q"].off_distributed
